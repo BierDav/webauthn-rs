@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 #[cfg(feature = "ctap2")]
 use serde_cbor_2::{ser::to_vec_packed, Value};
 use url::Url;
-#[cfg(feature = "ctap2")]
-use webauthn_rs_proto::PublicKeyCredentialDescriptor;
 use webauthn_rs_proto::{
     PublicKeyCredential, PublicKeyCredentialCreationOptions, PublicKeyCredentialRequestOptions,
     RegisterPublicKeyCredential,
 };
+#[cfg(feature = "ctap2")]
+use webauthn_rs_proto::{PublicKeyCredentialDescriptor, User};
 
 #[cfg(any(all(doc, not(doctest)), feature = "ctap2"))]
 use crate::ctap2::commands::{
@@ -200,6 +200,11 @@ pub fn perform_auth_with_request(
         }),
         auth_data: Some(cred.response.authenticator_data),
         signature: Some(cred.response.signature),
+        user: cred.response.user_handle.map(|id| User {
+            id,
+            name: String::new(),
+            display_name: String::new(),
+        }),
         number_of_credentials: None,
         user_selected: None,
         large_blob_key: None,
@@ -208,4 +213,64 @@ pub fn perform_auth_with_request(
     // Write value with u32 keys
     let resp: BTreeMap<u32, Value> = resp.into();
     to_vec_packed(&resp).map_err(|_| WebauthnCError::Cbor)
+}
+
+#[cfg(all(test, feature = "ctap2"))]
+mod tests {
+    use super::*;
+    use crate::ctap2::CBORResponse;
+    use webauthn_rs_proto::{
+        AuthenticationExtensionsClientOutputs, AuthenticatorAssertionResponseRaw,
+    };
+
+    /// A backend that holds one passkey and signs with it, whatever it is asked.
+    struct OnePasskey;
+
+    impl AuthenticatorBackendHashedClientData for OnePasskey {
+        fn perform_register(
+            &mut self,
+            _: Vec<u8>,
+            _: PublicKeyCredentialCreationOptions,
+            _: u32,
+        ) -> Result<RegisterPublicKeyCredential, WebauthnCError> {
+            Err(WebauthnCError::NotSupported)
+        }
+
+        fn perform_auth(
+            &mut self,
+            _: Vec<u8>,
+            _: PublicKeyCredentialRequestOptions,
+            _: u32,
+        ) -> Result<PublicKeyCredential, WebauthnCError> {
+            Ok(PublicKeyCredential {
+                id: String::new(),
+                raw_id: vec![0x33; 16],
+                response: AuthenticatorAssertionResponseRaw {
+                    authenticator_data: vec![1, 2, 3, 4, 5],
+                    client_data_json: vec![],
+                    signature: vec![10, 11, 12],
+                    user_handle: Some(vec![0x44; 8]),
+                },
+                extensions: AuthenticationExtensionsClientOutputs::default(),
+                type_: "public-key".to_string(),
+            })
+        }
+    }
+
+    /// Sharing a passkey over caBLE (`share_cable_authenticator`): the browser on the other end
+    /// gets the user handle the backend signed for, as it would from a phone.
+    #[test]
+    fn shared_passkey_assertion_carries_the_user_handle() {
+        let request = GetAssertionRequest {
+            rp_id: "example.com".to_string(),
+            client_data_hash: vec![0x11; 32],
+            allow_list: vec![],
+            options: None,
+            pin_uv_auth_param: None,
+            pin_uv_auth_proto: None,
+        };
+        let bytes = perform_auth_with_request(&mut OnePasskey, request, 1000).unwrap();
+        let response = <GetAssertionResponse as CBORResponse>::try_from(&bytes).unwrap();
+        assert_eq!(response.user.map(|user| user.id), Some(vec![0x44; 8]));
+    }
 }

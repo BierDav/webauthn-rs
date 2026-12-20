@@ -685,8 +685,8 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
                 authenticator_data,
                 client_data_json: Vec::default(),
                 signature,
-                // TODO
-                user_handle: None,
+                // A passkey's relying party finds the account by it.
+                user_handle: ret.user.map(|user| user.id),
             },
             // TODO
             extensions: AuthenticationExtensionsClientOutputs::default(),
@@ -697,5 +697,127 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
 
 #[cfg(test)]
 mod tests {
-    // TODO
+    use super::*;
+    use crate::{
+        ctap2::commands::{GetAssertionResponse, GetInfoResponse},
+        transport::Token,
+        types::{CableRequestType, CableState, EnrollSampleStatus},
+    };
+    use async_trait::async_trait;
+    use serde_cbor_2::{ser::to_vec_packed, Value};
+    use std::sync::Mutex;
+    use webauthn_rs_proto::{
+        AuthenticatorTransport, PublicKeyCredentialDescriptor, PublicKeyCredentialRequestOptions,
+    };
+
+    /// An authenticator that answers every command with `response`, and keeps what it was sent.
+    #[derive(Debug)]
+    struct StubToken {
+        response: Vec<u8>,
+        sent: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl Token for StubToken {
+        type Id = ();
+
+        fn get_transport(&self) -> AuthenticatorTransport {
+            AuthenticatorTransport::Hybrid
+        }
+
+        async fn transmit_raw<U: UiCallback>(
+            &mut self,
+            cbor: &[u8],
+            _: &U,
+        ) -> Result<Vec<u8>, WebauthnCError> {
+            self.sent.lock().unwrap().push(cbor.to_vec());
+            Ok(self.response.clone())
+        }
+
+        async fn cancel(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+
+        async fn init(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoUi;
+
+    impl UiCallback for NoUi {
+        fn request_pin(&self) -> Option<String> {
+            None
+        }
+        fn request_touch(&self) {}
+        fn processing(&self) {}
+        fn fingerprint_enrollment_feedback(&self, _: u32, _: Option<EnrollSampleStatus>) {}
+        fn cable_qr_code(&self, _: CableRequestType, _: String) {}
+        fn dismiss_qr_code(&self) {}
+        fn cable_status_update(&self, _: CableState) {}
+    }
+
+    /// Signing in with a passkey: the relying party lists no credentials, the authenticator
+    /// (a phone over caBLE, a security key) picks one and says whose it is, and the relying party
+    /// finds the account by that user handle. Without it, the sign-in fails.
+    #[test]
+    fn passkey_assertion_carries_the_user_handle() {
+        let _ = tracing_subscriber::fmt().try_init();
+        let response = GetAssertionResponse {
+            credential: Some(PublicKeyCredentialDescriptor {
+                type_: "public-key".to_string(),
+                id: vec![0x33; 16],
+                transports: None,
+            }),
+            auth_data: Some(vec![1, 2, 3, 4, 5]),
+            signature: Some(vec![10, 11, 12]),
+            user: Some(User {
+                id: vec![0x44; 8],
+                name: String::new(),
+                display_name: String::new(),
+            }),
+            number_of_credentials: None,
+            user_selected: None,
+            large_blob_key: None,
+        };
+        let response: BTreeMap<u32, Value> = response.into();
+        let token = StubToken {
+            response: to_vec_packed(&response).unwrap(),
+            sent: Mutex::default(),
+        };
+        // As a phone says it over caBLE: it verifies the user itself.
+        let info = GetInfoResponse {
+            versions: ["FIDO_2_0".to_string()].into(),
+            options: Some(BTreeMap::from([("uv".to_string(), true)])),
+            ..Default::default()
+        };
+        let mut authenticator = Ctap20Authenticator::new_with_info(info, token, &NoUi);
+
+        let credential = AuthenticatorBackendHashedClientData::perform_auth(
+            &mut authenticator,
+            vec![0x11; 32],
+            PublicKeyCredentialRequestOptions {
+                challenge: vec![0x22; 32],
+                timeout: None,
+                rp_id: "example.com".to_string(),
+                allow_credentials: vec![],
+                hints: None,
+                user_verification: UserVerificationPolicy::Preferred,
+                extensions: None,
+            },
+            1000,
+        )
+        .unwrap();
+
+        assert_eq!(credential.raw_id, vec![0x33; 16]);
+        assert_eq!(credential.response.user_handle, Some(vec![0x44; 8]));
+        assert_eq!(credential.get_user_unique_id(), Some([0x44; 8].as_slice()));
+        // One command: phones hang up after it.
+        assert_eq!(authenticator.token.sent.lock().unwrap().len(), 1);
+    }
 }
