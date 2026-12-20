@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_cbor_2::Value;
 use std::{collections::BTreeMap, str::FromStr};
-use webauthn_rs_proto::{AllowCredentials, AuthenticatorTransport, PublicKeyCredentialDescriptor};
+use webauthn_rs_proto::{
+    AllowCredentials, AuthenticatorTransport, PublicKeyCredentialDescriptor, User,
+};
 
 use crate::ctap2::commands::{value_to_map, value_to_vec, value_to_vec_string};
 
@@ -39,7 +41,11 @@ pub struct GetAssertionResponse {
     pub credential: Option<PublicKeyCredentialDescriptor>,
     pub auth_data: Option<Vec<u8>>,
     pub signature: Option<Vec<u8>>,
-    // TODO: pub user: Option<User>,
+    /// The user the credential belongs to (`0x04`): the user handle a relying party needs to find
+    /// the account of a discoverable credential (a passkey), which it asked for without an
+    /// allow list. Authenticators usually send only its `id`; `name` and `display_name` are then
+    /// empty.
+    pub user: Option<User>,
     pub number_of_credentials: Option<u32>,
     pub user_selected: Option<bool>,
     pub large_blob_key: Option<Vec<u8>>,
@@ -174,6 +180,7 @@ impl From<GetAssertionResponse> for BTreeMap<u32, Value> {
             credential,
             auth_data,
             signature,
+            user,
             number_of_credentials,
             user_selected,
             large_blob_key,
@@ -205,6 +212,25 @@ impl From<GetAssertionResponse> for BTreeMap<u32, Value> {
         }
         if let Some(signature) = signature {
             keys.insert(0x03, Value::Bytes(signature));
+        }
+        if let Some(User {
+            id,
+            name,
+            display_name,
+        }) = user
+        {
+            let mut m = BTreeMap::from([(Value::Text("id".to_string()), Value::Bytes(id))]);
+            // Absent rather than empty, as authenticators send them.
+            if !name.is_empty() {
+                m.insert(Value::Text("name".to_string()), Value::Text(name));
+            }
+            if !display_name.is_empty() {
+                m.insert(
+                    Value::Text("displayName".to_string()),
+                    Value::Text(display_name),
+                );
+            }
+            keys.insert(0x04, Value::Map(m));
         }
         if let Some(number_of_credentials) = number_of_credentials {
             keys.insert(0x05, Value::Integer(number_of_credentials.into()));
@@ -254,7 +280,20 @@ impl TryFrom<BTreeMap<u32, Value>> for GetAssertionResponse {
             }),
             auth_data: raw.remove(&0x02).and_then(|v| value_to_vec_u8(v, "0x02")),
             signature: raw.remove(&0x03).and_then(|v| value_to_vec_u8(v, "0x03")),
-            // TODO: user: None, (0x04)
+            user: raw.remove(&0x04).and_then(|v| {
+                let mut v = value_to_map(v, "0x04")?;
+                let mut text = |key: &str| {
+                    v.remove(&Value::Text(key.to_string()))
+                        .and_then(|v| value_to_string(v, key))
+                        .unwrap_or_default()
+                };
+                let (name, display_name) = (text("name"), text("displayName"));
+                Some(User {
+                    id: value_to_vec_u8(v.remove(&Value::Text("id".to_string()))?, "0x04.id")?,
+                    name,
+                    display_name,
+                })
+            }),
             number_of_credentials: raw.remove(&0x05).and_then(|v| value_to_u32(&v, "0x05")),
             user_selected: raw.remove(&0x06).and_then(|v| value_to_bool(&v, "0x06")),
             large_blob_key: raw.remove(&0x07).and_then(|v| value_to_vec_u8(v, "0x07")),
@@ -267,5 +306,127 @@ crate::deserialize_cbor!(GetAssertionResponse);
 
 #[cfg(test)]
 mod tests {
-    // TODO
+    use super::*;
+    use crate::ctap2::CBORResponse;
+    use webauthn_rs_proto::User;
+
+    fn from_map(map: BTreeMap<u32, Value>) -> GetAssertionResponse {
+        <GetAssertionResponse as TryFrom<BTreeMap<u32, Value>>>::try_from(map).unwrap()
+    }
+
+    /// A discoverable credential's assertion (no allow list): the authenticator says whose
+    /// credential it was in `user` (0x04), which the relying party needs to find the account.
+    #[test]
+    fn get_assertion_response_with_user() {
+        let _ = tracing_subscriber::fmt().try_init();
+
+        #[rustfmt::skip]
+        let bytes = hex::decode(concat!(
+            "a4", // map(4)
+            // credential
+            "01", // key: unsigned(1)
+            "a2", // value: map(2)
+            "626964", // key: text("id")
+            "50", // value: bytes(16)
+            "33333333333333333333333333333333",
+            "6474797065", // key: text("type")
+            "6a7075626c69632d6b6579", // value: text("public-key")
+            // authData
+            "02", // key: unsigned(2)
+            "45", // value: bytes(5)
+            "0102030405",
+            // signature
+            "03", // key: unsigned(3)
+            "43", // value: bytes(3)
+            "0a0b0c",
+            // user
+            "04", // key: unsigned(4)
+            "a3", // value: map(3)
+            "626964", // key: text("id")
+            "48", // value: bytes(8)
+            "4444444444444444",
+            "646e616d65", // key: text("name")
+            "71616c696365406578616d706c652e636f6d", // value: text("alice@example.com")
+            "6b646973706c61794e616d65", // key: text("displayName")
+            "65416c696365", // value: text("Alice")
+        ))
+        .unwrap();
+
+        let r = <GetAssertionResponse as CBORResponse>::try_from(bytes.as_slice()).unwrap();
+        let user = r.user.as_ref().expect("user");
+        assert_eq!(user.id, vec![0x44; 8]);
+        assert_eq!(user.name, "alice@example.com");
+        assert_eq!(user.display_name, "Alice");
+
+        // And back, as an authenticator sends it (`share_cable_authenticator`).
+        let map: BTreeMap<u32, Value> = r.into();
+        assert_eq!(
+            map.get(&0x04),
+            Some(&Value::Map(BTreeMap::from([
+                (Value::Text("id".to_string()), Value::Bytes(vec![0x44; 8])),
+                (
+                    Value::Text("name".to_string()),
+                    Value::Text("alice@example.com".to_string())
+                ),
+                (
+                    Value::Text("displayName".to_string()),
+                    Value::Text("Alice".to_string())
+                ),
+            ])))
+        );
+    }
+
+    /// Authenticators usually send only the user's `id` (CTAP 2.1 §6.2.2: `name` and
+    /// `displayName` only after user verification, with several accounts).
+    #[test]
+    fn get_assertion_response_with_user_id_only() {
+        let r = from_map(BTreeMap::from([
+            (0x02, Value::Bytes(vec![1, 2, 3, 4, 5])),
+            (0x03, Value::Bytes(vec![10, 11, 12])),
+            (
+                0x04,
+                Value::Map(BTreeMap::from([(
+                    Value::Text("id".to_string()),
+                    Value::Bytes(vec![0x55; 4]),
+                )])),
+            ),
+        ]));
+        assert_eq!(
+            r.user,
+            Some(User {
+                id: vec![0x55; 4],
+                name: String::new(),
+                display_name: String::new(),
+            })
+        );
+
+        let map: BTreeMap<u32, Value> = r.into();
+        assert_eq!(
+            map.get(&0x04),
+            Some(&Value::Map(BTreeMap::from([(
+                Value::Text("id".to_string()),
+                Value::Bytes(vec![0x55; 4]),
+            )])))
+        );
+    }
+
+    /// An assertion for a credential from the allow list has no `user`; one without an `id` is
+    /// no user at all.
+    #[test]
+    fn get_assertion_response_without_user() {
+        let r = from_map(BTreeMap::from([
+            (0x02, Value::Bytes(vec![1, 2, 3, 4, 5])),
+            (0x03, Value::Bytes(vec![10, 11, 12])),
+        ]));
+        assert_eq!(r.user, None);
+
+        let r = from_map(BTreeMap::from([(
+            0x04,
+            Value::Map(BTreeMap::from([(
+                Value::Text("name".to_string()),
+                Value::Text("alice".to_string()),
+            )])),
+        )]));
+        assert_eq!(r.user, None);
+    }
 }
