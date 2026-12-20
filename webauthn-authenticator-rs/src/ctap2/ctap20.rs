@@ -652,6 +652,12 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
             None
         };
         let (pin_uv_auth_proto, pin_uv_auth_param) = auth_token.into_pin_uv_params();
+        // CTAP 2.0 § 5.2: an authenticator may leave the credential out of its answer when the
+        // allow list held exactly one; the answer is then for that one.
+        let only_allowed = match options.allow_credentials.as_slice() {
+            [only] => Some((only.id.clone(), only.type_.clone())),
+            _ => None,
+        };
 
         let ga = GetAssertionRequest {
             rp_id: options.rp_id,
@@ -666,14 +672,10 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
         let ret = block_on(self.token.transmit(ga, self.ui_callback))?;
         trace!(?ret);
 
-        let raw_id = ret
+        let (raw_id, type_) = ret
             .credential
-            .as_ref()
-            .map(|c| c.id.to_owned())
-            .ok_or(WebauthnCError::Cbor)?;
-        let type_ = ret
-            .credential
-            .map(|c| c.type_)
+            .map(|c| (c.id, c.type_))
+            .or(only_allowed)
             .ok_or(WebauthnCError::Cbor)?;
         let signature = ret.signature.ok_or(WebauthnCError::Cbor)?;
         let authenticator_data = ret.auth_data.ok_or(WebauthnCError::Cbor)?;
@@ -707,7 +709,8 @@ mod tests {
     use serde_cbor_2::{ser::to_vec_packed, Value};
     use std::sync::Mutex;
     use webauthn_rs_proto::{
-        AuthenticatorTransport, PublicKeyCredentialDescriptor, PublicKeyCredentialRequestOptions,
+        AllowCredentials, AuthenticatorTransport, PublicKeyCredentialDescriptor,
+        PublicKeyCredentialRequestOptions,
     };
 
     /// An authenticator that answers every command with `response`, and keeps what it was sent.
@@ -819,5 +822,71 @@ mod tests {
         assert_eq!(credential.get_user_unique_id(), Some([0x44; 8].as_slice()));
         // One command: phones hang up after it.
         assert_eq!(authenticator.token.sent.lock().unwrap().len(), 1);
+    }
+
+    /// CTAP 2.0 § 5.2: with exactly one credential in the allow list, the authenticator may leave
+    /// it out of its answer, as phones do over caBLE.
+    #[test]
+    fn assertion_without_credential_is_for_the_only_allowed_one() {
+        let _ = tracing_subscriber::fmt().try_init();
+        let answer = |credential: Option<Vec<u8>>| {
+            let response: BTreeMap<u32, Value> = GetAssertionResponse {
+                credential: credential.map(|id| PublicKeyCredentialDescriptor {
+                    type_: "public-key".to_string(),
+                    id,
+                    transports: None,
+                }),
+                auth_data: Some(vec![1, 2, 3, 4, 5]),
+                signature: Some(vec![10, 11, 12]),
+                user: None,
+                number_of_credentials: None,
+                user_selected: None,
+                large_blob_key: None,
+            }
+            .into();
+            StubToken {
+                response: to_vec_packed(&response).unwrap(),
+                sent: Mutex::default(),
+            }
+        };
+        let assert = |token: StubToken, allowed: Vec<Vec<u8>>| {
+            let info = GetInfoResponse {
+                versions: ["FIDO_2_0".to_string()].into(),
+                options: Some(BTreeMap::from([("uv".to_string(), true)])),
+                ..Default::default()
+            };
+            let mut authenticator = Ctap20Authenticator::new_with_info(info, token, &NoUi);
+            AuthenticatorBackendHashedClientData::perform_auth(
+                &mut authenticator,
+                vec![0x11; 32],
+                PublicKeyCredentialRequestOptions {
+                    challenge: vec![0x22; 32],
+                    timeout: None,
+                    rp_id: "example.com".to_string(),
+                    allow_credentials: allowed
+                        .into_iter()
+                        .map(|id| AllowCredentials {
+                            type_: "public-key".to_string(),
+                            id,
+                            transports: None,
+                        })
+                        .collect(),
+                    hints: None,
+                    user_verification: UserVerificationPolicy::Required,
+                    extensions: None,
+                },
+                1000,
+            )
+        };
+
+        let credential = assert(answer(None), vec![vec![0x55; 16]]).unwrap();
+        assert_eq!(credential.raw_id, vec![0x55; 16]);
+        assert_eq!(credential.type_, "public-key");
+        // Which credential signed is unknown when the list had none, or several.
+        assert!(assert(answer(None), vec![]).is_err());
+        assert!(assert(answer(None), vec![vec![0x55; 16], vec![0x66; 16]]).is_err());
+        // An answer that names its credential is taken at its word.
+        let credential = assert(answer(Some(vec![0x77; 16])), vec![vec![0x55; 16]]).unwrap();
+        assert_eq!(credential.raw_id, vec![0x77; 16]);
     }
 }
